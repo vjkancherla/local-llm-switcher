@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local state and config (if they exist in the project dir)
+.config/
+.local/
+state/
+logs/
+*.log
+
+# IDEs
+.vscode/
+.idea/
+
+# Environment / Secrets
+.env
+*.env
+```

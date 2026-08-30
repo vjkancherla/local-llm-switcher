@@ -1,0 +1,64 @@
+{
+  "defaults": {
+    // Path to YOUR llama.cpp checkout on this machine. It must contain
+    // build/bin/llama-server. Point it wherever you built llama.cpp — a
+    // home-relative (~) or absolute path both work. Change this one line to
+    // make the tool yours.
+    // Override without editing the file: export LLM_SWITCH_LLAMA_DIR=~/code/llama.cpp
+    "llama_cpp_dir": "~/code/llama.cpp",
+
+    // The id reported by /v1/models. Fixed, so Cline is configured once and
+    // never touched again. --alias takes a comma-separated list, so
+    // "local-model,qwen3.6-35b" would expose both names if you ever want that.
+    "alias": "local-model",
+
+    "host": "127.0.0.1",
+    "port": 8080,
+
+    // generous: a first-time -hf pull has to download the model
+    "startup_timeout": 900,
+
+    // applied to every model; a model's own args come after and win
+    "args": "-ngl 999 -fa on -np 1 -c 131072 -t 8 --load-mode mlock --jinja"
+  },
+
+  "models": [
+    {
+      "name": "Qwen3.6-35b-A3B Uncensored",
+      "hf": "HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive:Q4_K_P",
+      "args": "--temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --presence-penalty 0.0"
+    },
+    {
+      "name": "Qwen3.8-27b Uncensored",
+      "hf": "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF:Q4_K_P",
+      "args": "--temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --presence-penalty 0.0"
+    },
+    {
+      "name": "Qwen3.8-27B-DavidAU-Quant2",
+      "hf": "DavidAU/Qwen3.8-27B-Cold-Fusion-GAIN-V1.1-NM-DAU-NEO-MAX-MTP-GGUF:IQ2_M",
+      "args": "--temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --presence-penalty 0.0"
+    },
+    {
+      "name": "Qwen3.8-27B-Unsolth-Quant2",
+      "hf": "unsloth/Qwen3.8-27B-GGUF:UD-Q2_K_XL",
+      "args": "--temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --presence-penalty 0.0"
+    },
+    {
+      "name": "Ornith-1.5-35b-A3B",
+      "path": "~/.cache/huggingface/hub/models--ornith-ai--Ornith-1.5-35B-A3B-GGUF/snapshots/*/Ornith-1.5-35B-Q4_K_M.gguf",
+      "args": "--temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --presence-penalty 0.0"
+    },
+    {
+      "name": "Gemma4-26b-A4B Uncensored",
+      "hf": "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP:Q4_K_M",
+      "args": "--temp 0.6 --top-k 64 --top-p 0.9 --min-p 0.05 --repeat-penalty 1.1"
+    },
+    {
+      // flagged in the picker as unsuitable for agentic coding
+      "name": "Meta-Llama3.3-8b Uncensored",
+      "hf": "mradermacher/Llama3.3-8B-Instruct-Thinking-Heretic-Uncensored-Claude-4.5-Opus-High-Reasoning-i1-GGUF:Q5_K_M",
+      "args": "--temp 0.7 --top-k 40 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.05",
+      "agentic": false
+    }
+  ]
+}

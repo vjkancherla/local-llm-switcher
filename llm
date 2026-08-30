@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""llm - swap the model served by llama-server.
+
+Usage:
+  llm                 interactive picker
+  llm pick            native macOS dialog (for Automator / hotkeys)
+  llm switch NAME     load a specific model
+  llm stop            unload, free the VRAM
+  llm status          what's loaded
+  llm logs [-f]       show the current server log
+  llm list            list configured models
+"""
+
+import argparse
+import glob
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+CONFIG = Path(os.environ.get(
+    "LLM_SWITCH_CONFIG", Path.home() / ".config/llm-switch/models.json"))
+STATE = Path(os.environ.get(
+    "LLM_SWITCH_STATE", Path.home() / ".local/state/llm-switch"))
+PIDFILE = STATE / "server.pid"
+CURRENT = STATE / "current.json"
+
+TTY = sys.stdout.isatty()
+
+# exit quietly when piped into head/less rather than dumping a traceback
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if TTY else text
+
+
+def die(msg):
+    sys.exit(c("31", "error: ") + msg)
+
+
+# ---------------------------------------------------------------- config
+
+def strip_comments(text):
+    """Allow // comment lines in the config. Only whole lines, so a // inside
+    a string value is left alone."""
+    return "\n".join("" if ln.lstrip().startswith("//") else ln
+                     for ln in text.splitlines())
+
+
+def load_config():
+    if not CONFIG.exists():
+        die(f"no config at {CONFIG}\n"
+            f"       create it, or set LLM_SWITCH_CONFIG to point elsewhere.")
+    try:
+        cfg = json.loads(strip_comments(CONFIG.read_text())) or {}
+    except json.JSONDecodeError as e:
+        die(f"{CONFIG} is not valid JSON:\n       line {e.lineno}: {e.msg}")
+
+    d = cfg.get("defaults") or {}
+    models = cfg.get("models") or []
+    if not models:
+        die(f"{CONFIG} defines no models")
+
+    names = [m.get("name") for m in models]
+    if None in names:
+        die("every model needs a 'name'")
+    dupes = {n for n in names if names.count(n) > 1}
+    if dupes:
+        die(f"duplicate model names: {', '.join(sorted(dupes))}")
+
+    d.setdefault("host", "127.0.0.1")
+    d.setdefault("port", 8080)
+    d.setdefault("startup_timeout", 900)
+    return d, models
+
+
+def find_model(models, name):
+    for m in models:
+        if m["name"] == name:
+            return m
+    die(f"no model named '{name}'. Run 'llm list' to see what's configured.")
+
+
+def resolve_path(spec, name):
+    """Expand ~ and globs in a -m path, insisting on exactly one match."""
+    hits = sorted(glob.glob(os.path.expanduser(spec)))
+    if not hits:
+        die(f"model '{name}': path matched nothing:\n       {spec}")
+    if len(hits) > 1:
+        listing = "\n       ".join(hits)
+        die(f"model '{name}': path is ambiguous, {len(hits)} matches:\n       {listing}")
+    return hits[0]
+
+
+def build_argv(d, m):
+    """Assemble the full llama-server command line."""
+    # llama_cpp_dir is per-machine, so let an env var override the config.
+    # e.g. export LLM_SWITCH_LLAMA_DIR=~/code/llama.cpp
+    root_spec = os.environ.get("LLM_SWITCH_LLAMA_DIR") or d.get("llama_cpp_dir", ".")
+    root = Path(os.path.expanduser(root_spec)).resolve()
+    binary = root / "build/bin/llama-server"
+    if not binary.exists():
+        die(f"llama-server not found at {binary}\n"
+            f"       set 'llama_cpp_dir' in {CONFIG}, or\n"
+              f"       export LLM_SWITCH_LLAMA_DIR to point at your llama.cpp build.")
+
+    argv = [str(binary)]
+    if "hf" in m and "path" in m:
+        die(f"model '{m['name']}': set either 'hf' or 'path', not both")
+    if "hf" in m:
+        argv += ["-hf", str(m["hf"])]
+    elif "path" in m:
+        argv += ["-m", resolve_path(str(m["path"]), m["name"])]
+    else:
+        die(f"model '{m['name']}': needs an 'hf' or a 'path'")
+
+    # defaults first so a model's own args win on any repeated flag
+    argv += shlex.split(d.get("args", ""))
+    argv += shlex.split(m.get("args", ""))
+
+    alias = m.get("alias", d.get("alias"))
+    if alias:
+        argv += ["--alias", str(alias)]
+    argv += ["--host", str(d["host"]), "--port", str(d["port"])]
+    return argv, root, alias
+
+
+# ---------------------------------------------------------------- process
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, ValueError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def is_llama(pid):
+    """Guard against a recycled PID belonging to something else."""
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.exists():                      # Linux
+        try:
+            return "llama-server" in cmdline.read_bytes().decode("utf-8", "replace")
+        except OSError:
+            return False
+    try:                                      # macOS / BSD
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5)
+        return "llama-server" in out.stdout
+    except (OSError, subprocess.SubprocessError):
+        return alive(pid)
+
+
+def clear_state():
+    PIDFILE.unlink(missing_ok=True)
+    CURRENT.unlink(missing_ok=True)
+
+
+def running():
+    """(pid, meta) for our server, or (None, {}). Cleans up stale state."""
+    if not PIDFILE.exists():
+        return None, {}
+    try:
+        pid = int(PIDFILE.read_text().strip())
+    except (ValueError, OSError):
+        clear_state()
+        return None, {}
+    if not alive(pid) or not is_llama(pid):
+        clear_state()
+        return None, {}
+    meta = {}
+    if CURRENT.exists():
+        try:
+            meta = json.loads(CURRENT.read_text())
+        except json.JSONDecodeError:
+            pass
+    return pid, meta
+
+
+def port_busy(host, port):
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex((probe, int(port))) == 0
+
+
+def wait_until(predicate, timeout, interval=0.25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def stop(d, quiet=False):
+    pid, meta = running()
+    if pid is None:
+        if not quiet:
+            print("Nothing running.")
+    else:
+        label = meta.get("name", "llama-server")
+        print(f"Stopping {c('1', label)} (pid {pid})...")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not wait_until(lambda: not alive(pid), 15):
+            print("  still up after 15s, sending SIGKILL")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            wait_until(lambda: not alive(pid), 5)
+        clear_state()
+
+    if port_busy(d["host"], d["port"]):
+        print(f"  waiting for port {d['port']} to free up...")
+        if not wait_until(lambda: not port_busy(d["host"], d["port"]), 30):
+            die(f"port {d['port']} is still in use by something else.")
+    return True
+
+
+# ---------------------------------------------------------------- health
+
+def health_ok(host, port):
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    try:
+        with urlopen(f"http://{probe}:{port}/health", timeout=2) as r:
+            return r.status == 200
+    except (URLError, OSError):
+        return False
+
+
+def served_ids(host, port):
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    try:
+        with urlopen(f"http://{probe}:{port}/v1/models", timeout=5) as r:
+            data = json.load(r)
+        return [m.get("id") for m in data.get("data", [])]
+    except (URLError, OSError, json.JSONDecodeError):
+        return []
+
+
+def tail(path, n=25):
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return "(no log)"
+    return "\n".join("  | " + ln for ln in lines[-n:])
+
+
+# ---------------------------------------------------------------- switch
+
+SPIN = "|/-\\"
+
+
+def switch(d, models, name):
+    m = find_model(models, name)
+    argv, cwd, alias = build_argv(d, m)
+
+    stop(d, quiet=True)
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    logfile = STATE / f"{name}.log"
+    log = open(logfile, "wb")
+
+    print(f"Starting {c('1', name)}...")
+    proc = subprocess.Popen(
+        argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, start_new_session=True)
+    PIDFILE.write_text(str(proc.pid))
+    CURRENT.write_text(json.dumps({
+        "name": name, "pid": proc.pid, "alias": alias,
+        "started": time.time(), "log": str(logfile)}))
+
+    timeout = float(d["startup_timeout"])
+    start = time.monotonic()
+    i = 0
+    try:
+        while True:
+            if health_ok(d["host"], d["port"]):
+                break
+            if proc.poll() is not None:
+                clear_state()
+                if TTY:
+                    sys.stderr.write("\r\033[K")
+                die(f"llama-server exited with code {proc.returncode}.\n"
+                    f"       Last lines of {logfile}:\n{tail(logfile)}")
+            if time.monotonic() - start > timeout:
+                if TTY:
+                    sys.stderr.write("\r\033[K")
+                die(f"still not ready after {int(timeout)}s. It may still be "
+                    f"downloading - watch it with 'llm logs -f'.")
+            if TTY:
+                sys.stderr.write(
+                    f"\r  {SPIN[i % 4]} loading... {int(time.monotonic()-start)}s")
+                sys.stderr.flush()
+            i += 1
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        if TTY:
+            sys.stderr.write("\r\033[K")
+        print("Interrupted - shutting the server back down.")
+        stop(d, quiet=True)
+        sys.exit(130)
+
+    if TTY:
+        sys.stderr.write("\r\033[K")
+    elapsed = int(time.monotonic() - start)
+    print(c("32", f"Ready in {elapsed}s.") +
+          f"  http://{d['host']}:{d['port']}")
+
+    ids = served_ids(d["host"], d["port"])
+    if ids:
+        print(f"  /v1/models -> {c('1', ', '.join(ids))}")
+        if alias and alias not in ids:
+            print(c("33", f"  warning: expected alias '{alias}' but the server "
+                          f"reports the id above.\n"
+                          f"  Your build may not support --alias; point Cline at "
+                          f"the reported id instead."))
+    else:
+        print(c("33", "  warning: could not read /v1/models"))
+    return elapsed, ids
+
+
+# ---------------------------------------------------------------- native GUI
+
+UNLOAD_LABEL = "Stop server"
+
+
+def osa(script):
+    """Run AppleScript. Returns stdout, or None if osascript isn't available."""
+    try:
+        r = subprocess.run(["osascript", "-e", script],
+                           capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip()
+
+
+def _esc(text):
+    """Escape for an AppleScript string literal. Newlines matter: a literal
+    newline inside a quoted AppleScript string is a syntax error, so a
+    multi-line message would make osascript fail silently."""
+    return (str(text).replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "").replace("\t", "  "))
+
+
+def notify(text, title="llm"):
+    osa(f'display notification "{_esc(text)}" with title "{_esc(title)}"')
+
+
+def alert(text, title="llm"):
+    text = str(text)
+    if len(text) > 700:                      # keep the dialog usable
+        text = text[:700] + "\n[...] see 'llm logs'"
+    osa(f'display dialog "{_esc(text)}" with title "{_esc(title)}" '
+        f'buttons {{"OK"}} default button "OK" with icon stop')
+
+
+def confirm(text, affirm, title="llm"):
+    """Two-button dialog. Returns True only if the affirmative button is hit.
+    Neither button is named Cancel: AppleScript treats that name specially and
+    raises error -128 instead of returning it."""
+    out = osa(f'display dialog "{_esc(text)}" with title "{_esc(title)}" '
+              f'buttons {{"Not now", "{_esc(affirm)}"}} '
+              f'default button "Not now" with icon caution')
+    return bool(out) and out.strip().endswith(affirm)
+
+
+def cmd_pick(d, models, current):
+    """Native macOS picker. Safe to launch with no terminal attached."""
+    if sys.platform != "darwin":
+        die("'llm pick' needs macOS. Use 'llm' for the terminal picker.")
+
+    labels, default = [], None
+    for m in models:
+        label = m["name"]
+        if not m.get("agentic", True):
+            label += "  [not for coding]"
+        if m["name"] == current:
+            label += "  (loaded)"
+            default = label
+        labels.append(label)
+    if current:
+        labels.append(UNLOAD_LABEL)
+
+    items = "{" + ", ".join(f'"{_esc(l)}"' for l in labels) + "}"
+    prompt = f"Currently loaded: {current}" if current else "No model loaded"
+    script = (f'tell application "System Events"\n'
+              f'  activate\n'
+              f'  choose from list {items} with title "llm" '
+              f'with prompt "{_esc(prompt)}"')
+    if default:
+        script += f' default items {{"{_esc(default)}"}}'
+    script += "\nend tell"
+
+    choice = osa(script)
+    if choice is None:
+        die("osascript unavailable")
+    if choice in ("", "false"):          # user hit Cancel
+        return
+
+    if choice == UNLOAD_LABEL:
+        stop(d)
+        notify("Server stopped.")
+        return
+
+    try:
+        name = models[labels.index(choice)]["name"]
+    except ValueError:                       # unexpected reply from osascript
+        alert(f"Unrecognised selection: {choice}")
+        return
+
+    # The loaded model is pre-selected, so OK/Return lands here by default.
+    # Reloading costs a full unload plus reload, so make it deliberate.
+    if name == current and health_ok(d["host"], d["port"]):
+        if not confirm(f"{name} is already loaded and serving requests.\n\n"
+                       f"Reload it anyway?", "Reload"):
+            return
+
+    notify(f"Loading {name}...")
+    try:
+        elapsed, ids = switch(d, models, name)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            alert(str(e.code) if isinstance(e.code, str) else f"{name} failed to load.")
+        raise
+    served = ids[0] if ids else "?"
+    notify(f"Ready in {elapsed}s - serving {served}", title=name)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_list(d, models, current):
+    for i, m in enumerate(models, 1):
+        mark = c("32", "*") if m["name"] == current else " "
+        tag = "" if m.get("agentic", True) else c("33", "  [not for agentic coding]")
+        src = m.get("hf") or m.get("path")
+        print(f" {mark} {i:>2}. {c('1', m['name'])}{tag}")
+        print(f"        {c('90', src)}")
+
+
+def cmd_status(d, models):
+    pid, meta = running()
+    if pid is None:
+        print("No model loaded.")
+        return
+    up = int(time.time() - meta.get("started", time.time()))
+    h, rem = divmod(up, 3600)
+    mins, secs = divmod(rem, 60)
+    uptime = f"{h}h {mins}m" if h else (f"{mins}m {secs}s" if mins else f"{secs}s")
+    ready = health_ok(d["host"], d["port"])
+    print(f"{c('1', meta.get('name', '?'))}  pid {pid}  up {uptime}")
+    print(f"  {'ready' if ready else c('33', 'loading')}  "
+          f"http://{d['host']}:{d['port']}")
+    ids = served_ids(d["host"], d["port"])
+    if ids:
+        print(f"  /v1/models -> {', '.join(ids)}")
+    print(f"  log: {meta.get('log', '?')}")
+
+
+def cmd_logs(follow):
+    _, meta = running()
+    logfile = meta.get("log")
+    if not logfile:
+        candidates = sorted(STATE.glob("*.log"), key=lambda p: p.stat().st_mtime)
+        if not candidates:
+            die("no logs yet")
+        logfile = str(candidates[-1])
+    if follow:
+        try:
+            subprocess.call(["tail", "-f", logfile])
+        except KeyboardInterrupt:
+            pass
+    else:
+        print(tail(logfile, 60))
+
+
+def cmd_menu(d, models, current):
+    print("Available models:\n")
+    cmd_list(d, models, current)
+    print()
+    try:
+        raw = input("Pick a number (q to quit): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if raw.lower() in ("q", "quit", ""):
+        return
+    if not raw.isdigit() or not 1 <= int(raw) <= len(models):
+        die(f"'{raw}' isn't one of 1-{len(models)}")
+    choice = models[int(raw) - 1]["name"]
+    if choice == current:
+        print(f"{choice} is already loaded. Reloading it.")
+    switch(d, models, choice)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="llm", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+    sw = sub.add_parser("switch", help="load a specific model")
+    sw.add_argument("name")
+    sub.add_parser("pick", help="native macOS picker dialog")
+    sub.add_parser("stop", help="unload the current model")
+    sub.add_parser("status", help="show what's loaded")
+    sub.add_parser("list", help="list configured models")
+    lg = sub.add_parser("logs", help="show the current server log")
+    lg.add_argument("-f", "--follow", action="store_true")
+    args = p.parse_args()
+
+    if args.cmd == "logs":
+        return cmd_logs(args.follow)
+
+    d, models = load_config()
+    _, meta = running()
+    current = meta.get("name")
+
+    if args.cmd == "switch":
+        switch(d, models, args.name)
+    elif args.cmd == "pick":
+        cmd_pick(d, models, current)
+    elif args.cmd == "stop":
+        stop(d)
+    elif args.cmd == "status":
+        cmd_status(d, models)
+    elif args.cmd == "list":
+        cmd_list(d, models, current)
+    else:
+        cmd_menu(d, models, current)
+
+
+if __name__ == "__main__":
+    main()
