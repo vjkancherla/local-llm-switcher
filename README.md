@@ -7,6 +7,19 @@ Everything per-machine — the llama.cpp build location, host, port, and the mod
 list — comes from a config file, so this repo works out of the box. The only
 thing you change is one path (see Configure below).
 
+## Contents
+
+- [Install](#install)
+- [Configure](#configure)
+- [Configure OpenCode](#configure-opencode)
+- [Configure Cline (legacy)](#configure-cline-legacy)
+- [Use](#use)
+- [Adding a model](#adding-a-model)
+- [Notes](#notes)
+- [Native picker (no terminal)](#native-picker-no-terminal)
+  - [Give it a Dock icon](#give-it-a-dock-icon)
+  - [Or bind it to a hotkey](#or-bind-it-to-a-hotkey)
+
 ## Install
 
 ```bash
@@ -48,9 +61,65 @@ State (PID, current model, per-model logs) lives in
 `~/.local/state/llm-switch/`, and the config path itself can be moved with the
 `LLM_SWITCH_CONFIG` environment variable.
 
-## Configure Cline once
+## Configure OpenCode
 
-Start any model (`llm switch <name>`), then in Cline:
+OpenCode is the recommended client here. Start a model first, then point
+OpenCode at the same endpoint:
+
+```bash
+llm switch <name>     # e.g. Qwen4-35B-A3B-UD-Q4_K_M
+llm status            # confirm the served id is local-model
+```
+
+Create or edit `opencode.jsonc` in your project, or globally at
+`~/.config/opencode/opencode.jsonc`:
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "local/local-model",
+  "providers": {
+    "local": {
+      "name": "Local llama-server",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "local-model": {
+          "name": "llama.cpp (local-model)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- `local/local-model` is `<provider id>/<model key>`; the key is what
+  llama-server reports at `/v1/models`. `defaults.args` includes
+  `--alias local-model`, so it stays the same when you switch models.
+- No API key is needed: llama-server does not require bearer auth, so
+  `settings.apiKey` is omitted.
+- Keep `image` in `capabilities.input` only for models with an `mmproj` vision
+  projector. Match `limit.context` to the `-c` value in your `models.json`
+  (131072 in the bundled defaults).
+- Run `opencode` and select the model with `/models` if it isn't already
+  active. Config changes reload live; `/reload` forces a full reload.
+- The port in `baseURL` must match `port` in your config (8080 in the template).
+  Check the actual value with `llm status`.
+
+## Configure Cline (legacy)
+
+If you still use Cline: start any model (`llm switch <name>`), then in Cline:
 
 - Provider: **OpenAI Compatible**
 - Base URL: `http://127.0.0.1:8080/v1`
@@ -96,8 +165,24 @@ Append to `models` in `~/.config/llm-switch/models.json`:
 ```
 
 Use `"path"` instead of `"hf"` for a local GGUF; globs are allowed but must
-resolve to exactly one file. Add `"agentic": false` to flag a model as
-unsuitable for coding — the picker labels it.
+resolve to exactly one file. Add `"mmproj"` for a vision projector (globs work
+there too), and add `"--mmproj-auto"` to the model's `args` if your defaults
+contain `--no-mmproj`:
+
+```json
+{
+  "name": "qwen4-35b-vision",
+  "hf": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+  "mmproj": "~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/mmproj-BF16.gguf",
+  "args": "--mmproj-auto --load-mode mmap+mlock --lazy-mode auto --temp 1.0 --top-k 20 --top-p 0.95"
+}
+```
+
+For Qwen4, `--load-mode mmap+mlock --lazy-mode auto` reads the large n-gram
+embedding table from SSD on demand instead of keeping it resident in RAM.
+
+Add `"agentic": false` to flag a model as unsuitable for coding — the picker
+labels it.
 
 `defaults.args` applies to every model and a model's own `args` come after,
 so a repeated flag in a model block wins. `//` comment lines are supported.

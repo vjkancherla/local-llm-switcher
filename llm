@@ -121,6 +121,8 @@ def build_argv(d, m):
         argv += ["-m", resolve_path(str(m["path"]), m["name"])]
     else:
         die(f"model '{m['name']}': needs an 'hf' or a 'path'")
+    if "mmproj" in m:
+        argv += ["--mmproj", resolve_path(str(m["mmproj"]), m["name"])]
 
     # defaults first so a model's own args win on any repeated flag
     argv += shlex.split(d.get("args", ""))

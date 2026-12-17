@@ -1,19 +1,31 @@
 # Progress
 
-Updated: 2026-08-30
+Updated: 2026-12-17
+Head: 3c128d94e65e8fe7ba970120c41c3718b4d5419a
 
 ## Working
-- [x] Replace hardcoded llama.cpp path in models.json with documented placeholder.
-- [x] Add LLM_SWITCH_LLAMA_DIR env override + clearer error in llm.
-- [x] Rewrite README: explicit path-config step, corrected port, drop user notes.
-- [x] Test: py_compile, list/status/help, switch error path, env override — pass.
-- [x] git init (main), commit e96c795, gh repo create (public), push origin/main.
+- Qwen4-35B-A3B-UD-Q4_K_M is loaded and serving `local-model` on 8050.
 
-## Remaining
-- None for this task.
+## Done (verified)
+- llama.cpp updated/rebuilt locally (external repo); see activeContext Verified State.
+- Three Qwen4 files downloaded manually; sizes 23.66 / 11.52 / 0.90 GB.
+- Live config uses local shard + BF16 mmproj with mmap+mlock/lazy-mode; text and vision tests passed.
+- `llm` gained an `mmproj` field and was installed to `~/.local/bin/llm`.
 
-## Known issues
-- gh 2.96.0 installed; 2.98.0 available (brew upgrade gh). Not blocking.
+## Broken (confirmed by execution)
+- HF CLI wrapper retried 14 times overnight without accumulating progress (temp files are non-resumable).
+- Parallel curl range tests jammed the link; user ordered a stop.
 
-## Status
-Task complete. Repo live: https://github.com/vjkancherla/local-llm-switcher (public).
+## Corrected but unconfirmed
+- none
+
+## Suspected
+- 35 GB model + mlock may pressure 64 GB RAM in longer sessions.
+
+## Blocked
+- none
+
+## Learnings
+- HF CLI v1.26.0 writes process-unique temp files and deletes them on failure; retries do not resume.
+- Piping `hf` output through `tee` suppresses its progress bar.
+- Download helper scripts were deleted at the user's request.
