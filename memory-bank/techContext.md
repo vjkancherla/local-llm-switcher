@@ -21,6 +21,6 @@
 - Relies on system paths for persistence and configuration.
 
 ## Do not touch
-- `~/.config/llm-switch/` (Configuration)
+- `~/.config/llm-switch/` (Configuration — edit only on explicit user request)
 - `~/.local/bin/llm` (Executable)
 - `~/.local/state/llm-switch/` (State)

@@ -1,23 +1,33 @@
 # Active Context
 
-Updated: 2026-08-30
+Updated: 2026-12-17
+Head: 3c128d94e65e8fe7ba970120c41c3718b4d5419a
 
-## Current focus
-Shared local-llm-switcher publicly on GitHub (vjkancherla/local-llm-switcher).
+## Next Action
+Run `llm status` to confirm the Qwen4 server is still healthy.
 
-## Recent changes
-- Removed hardcoded ~/Downloads/hugginfac/llama.cpp; llama_cpp_dir is now a
-  documented neutral placeholder.
-- Added LLM_SWITCH_LLAMA_DIR env override in llm + clearer missing-build error.
-- Unified default port to 8080; rewrote README with explicit llama.cpp path step.
-- Committed (e96c795) and pushed to public origin/main.
+## Verified State
+- `llm switch Qwen4-35B-A3B-UD-Q4_K_M` → 0 → 2026-12-17T00:14:41Z
+- `llm status` → 0 → 2026-12-17T00:15:19Z
+- `curl /health` → 0 → 2026-12-17T00:15:19Z
+- `python3 llm list` → 0 → 2026-12-17T00:15:19Z
+- `text + vision completions` → 0 → 2026-12-17T00:15:54Z
 
-## Next step
-Awaiting user instruction for the next task.
+## Unverified / Assumed
+- none
 
-## Active decisions
-- Default port unified to 8080 (llama.cpp standard; matches README + script).
-- Repo name local-llm-switcher, public.
+## Blockers
+- none
 
-## Blocked
-none
+## Verbatim Corrections
+- "Leave them uncommitted for now."
+- "Stop! Whatever you're doing to download it is completely jamming up my internet connection from this MacBook."
+- "Please note that I had issues with caffeinate before and it did not work as expected."
+- "The script is now running but unfortunately I can't see the progress of the download."
+
+## Watch out
+- No agent-side downloads or network diagnostics; the user's link jams.
+- HF CLI v1.26.0 does not resume across invocations; retries restart from zero.
+- Live config uses local `path` + `mmproj` globs so switching needs no network.
+- Download helper scripts were deleted; user preferred manual HF CLI commands.
+- `llama_cpp_dir` placeholder `~/code/llama.cpp` is not local; real build is `~/Downloads/hugginfac/llama.cpp`.
